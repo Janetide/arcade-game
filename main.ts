@@ -5,7 +5,8 @@
 // vendor/makefun-game.ts. Node standard library only; no network, no
 // environment reads; the same bytes come out of every run.
 
-import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, lstatSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
@@ -15,10 +16,37 @@ function repoRoot(): string {
   return fileURLToPath(new URL('./', import.meta.url));
 }
 
+// Make an entry removable by this user. cpSync copies the repo's modes,
+// so a previous run's output is read-only (dirs 0555, files 0444) and plain
+// rmSync on it fails EACCES: unlinking needs write permission on the
+// containing directory. Chmod bottom-up; a failure (e.g. a file owned by
+// someone else) is ignored — unlinking it via its parent dir still works.
+function makeWritable(path: string): void {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) return;
+    if (st.isDirectory()) {
+      for (const entry of readdirSync(path)) makeWritable(join(path, entry));
+      chmodSync(path, 0o755);
+    } else {
+      chmodSync(path, 0o644);
+    }
+  } catch {
+    // Not ours to chmod; removal below still works when the parent dir
+    // is writable.
+  }
+}
+
 function main(): void {
   const root = repoRoot();
-  rmSync(OUTPUT_DIR, { recursive: true, force: true });
-  mkdirSync(OUTPUT_DIR, { recursive: true });
+  // The grader mounts /output root-owned: the program user cannot remove
+  // the directory itself (rmSync on it throws EPERM, exit 1). Clear only
+  // the entries inside it, never the directory itself, and never mkdir it.
+  for (const entry of readdirSync(OUTPUT_DIR)) {
+    const p = join(OUTPUT_DIR, entry);
+    makeWritable(p);
+    rmSync(p, { recursive: true, force: true });
+  }
   cpSync(root + 'game', OUTPUT_DIR + '/game', { recursive: true });
   cpSync(root + 'screenshots', OUTPUT_DIR + '/screenshots', { recursive: true });
   const dossier = buildDossier(OUTPUT_DIR, {

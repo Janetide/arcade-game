@@ -50,3 +50,42 @@ path (wave-clear banner + bonus, then `beginWave(2)`).
 - No balance change was needed: the bot survived wave 1 with all lives and
   reached wave 2, while a player who never fires loses a life per breach —
   the difficulty curve reads as intended for a first session.
+
+## run_completes fix (2026-12-02, after first submit rejected, exit 1)
+
+First submit failed `run_completes`: the grader runs `node /bot/main.ts`
+as an unprivileged user on a read-only /bot with /output root-owned, and
+the old `main.ts` did `rmSync(OUTPUT_DIR, { recursive: true, force: true })`
+— deleting /output itself throws EPERM/EACCES, exit 1.
+
+Fix (only `main.ts` changed, nothing else): never delete /output itself
+and never mkdir it; clear only the entries inside it with `readdirSync`.
+One more catch found while verifying: `cpSync` copies the repo's modes, so
+a previous run's output is read-only (dirs 0555, files 0444) and plain
+`rmSync` on it fails EACCES on the second run in the same container.
+So each entry is first chmodded writable bottom-up (`makeWritable`,
+symlinks skipped, chmod errors ignored — unlinking via a writable parent
+dir still works), then removed.
+
+Grader-like verification (all in one shell, since bind mounts do not
+persist across shells; node v24.22.1, same major behaviour as the
+grader's node22 type-stripping):
+
+```
+rm -rf /tmp/grader-output /bot; mkdir -p /tmp/grader-output; chmod 777 /tmp/grader-output
+mount --bind /tmp/grader-output /output        # empty, root-owned, 777
+cp -r <build dir> /bot
+find /bot -type d -exec chmod 0555 {} +        # read-only repo copy
+find /bot -type f -exec chmod 0444 {} +
+cd /; su -s /bin/sh nobody -c 'node /bot/main.ts'
+```
+
+Results:
+- OLD main.ts (from git HEAD): exit 1 — `Error: EACCES, Permission denied: '/output'` at `rmSync` (main.ts:20). Reproduces the rejection.
+- NEW main.ts, run 1: exit 0; dossier.json sha256 `b8f9ec3416ef58c025befe3a87574c3a82b5741692ea865b30efcbfc0a397c2e` — byte-identical to the pre-fix dossier, so the fix changes no output.
+- NEW main.ts, run 2 (same /output, no cleanup in between): exit 0; dossier sha256 identical to run 1.
+- Stale-file test: pre-seeded `/output/stale.txt`, `/output/stale-dir/old.txt` (owned by nobody) and `/output/root-stale.txt` (root-owned, 666), then ran again: exit 0, all three stale entries gone, dossier sha256 still identical.
+- Cleanup: `umount /output` afterwards restored the previous /output contents (untouched).
+
+Note: /output in this VM is a symlink to /tmp/my-out; the bind mount was
+applied on top of it for the test and removed afterwards.
